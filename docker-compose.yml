@@ -1,0 +1,21 @@
+services:
+  credit-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: exchange-credit-recognition:latest
+    container_name: credit-recognition-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在挂载卷中，容器重建后数据与演示确认仍在
+      DB_PATH: /data/credit.db
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6

@@ -1,0 +1,187 @@
+等待服务就绪：http://127.0.0.1:8000/health
+  服务已就绪。
+  [PASS] GET /docs 返回 Swagger UI
+
+>>> POST /api/admin/reset-demo -> HTTP 200
+  [PASS] 重置演示数据成功
+    播种计数：{"ext_courses": 20, "required_courses": 6, "combos": 14, "students": 2, "records": 13, "seed_confirmations": 2}
+
+==============================================================================
+场景一：S2026001 林晓 —— 暂选 R2→C21（单门高数抵认，表面满分覆盖）
+==============================================================================
+
+>>> GET /api/students/S2026001 -> HTTP 200
+  [PASS] 读取 S2026001 详情
+    外校记录 8/16 条；已有确认 ['R3→C31']
+
+>>> POST /api/trials -> HTTP 201
+    请求: {"student_id": "S2026001", "tentative": [{"required_course_id": "R2", "combo_id": "C21"}]}
+  [PASS] 创建试算单成功
+    试算单 T-E2959943FB3A；创建时暂选校验错误：[]
+  [PASS] 暂选 R2→C21 当前合规（记录存在且未被占用）
+
+  --- 无老师暂选：全局最省学时方案（沿用已确认 R3→C31）---
+  ▶ 基线：补修总学时 56，补修课程 2 门，抵认 376/432 学时，占用外校记录 7 条
+      · [自由最优] MATH-101 高等数学A：必修 96 / 抵认 80 / 补修 16  ← C11 单门高等数学组合
+      · [自由最优] MATH-201 工程数学：必修 80 / 抵认 40 / 补修 40  ← C22 概率统计单课抵认
+      · [已确认] ENG-101 大学英语：必修 64 / 抵认 64 / 补修 0  ← C31 大学英语单课抵认
+      · [自由最优] CS-101 程序设计基础：必修 64 / 抵认 64 / 补修 0  ← C42 C语言＋数据结构组合
+      · [自由最优] PHY-101 大学物理：必修 80 / 抵认 80 / 补修 0  ← C51 大学物理单课抵认
+      · [自由最优] POL-101 思想道德与法治：必修 48 / 抵认 48 / 补修 0  ← C61 思修单课抵认
+
+  --- 带老师暂选 R2→C21：其余课程继续最优 ---
+  ▶ 带暂选：补修总学时 96，补修课程 1 门，抵认 336/432 学时，占用外校记录 6 条
+      · [全补] MATH-101 高等数学A：必修 96 / 抵认 0 / 补修 96  ← （不抵认）
+      · [暂选] MATH-201 工程数学：必修 80 / 抵认 80 / 补修 0  ← C21 高等数学单课抵认
+      · [已确认] ENG-101 大学英语：必修 64 / 抵认 64 / 补修 0  ← C31 大学英语单课抵认
+      · [自由最优] CS-101 程序设计基础：必修 64 / 抵认 64 / 补修 0  ← C42 C语言＋数据结构组合
+      · [自由最优] PHY-101 大学物理：必修 80 / 抵认 80 / 补修 0  ← C51 大学物理单课抵认
+      · [自由最优] POL-101 思想道德与法治：必修 48 / 抵认 48 / 补修 0  ← C61 思修单课抵认
+
+  学时差：带暂选 96 - 基线 56 = 40 学时
+    课程差异 R1 高等数学A：C11 补修 16 → None 补修 96 (Δ+80)
+    课程差异 R2 工程数学：C22 补修 40 → C21 补修 0 (Δ-40)
+  [PASS] 基线最省补修 = 56 学时（R1→C11 补16 + R2→C22 补40）
+  [PASS] 带暂选补修 = 96 学时（R1 被锁死只能全补 96）
+  [PASS] 学时差 = +40（暂选导致多补 40 学时）
+  [PASS] 标记 tentative_causes_more=true
+
+>>> GET /api/students/S2026001 -> HTTP 200
+  [PASS] 试算后 S2026001 仍只有种子确认 R3（试算不占记录）
+
+>>> POST /api/trials/T-E2959943FB3A/confirm -> HTTP 201
+  [PASS] 合规但增加补修的暂选确认成功（201，1 项）
+    确认结果：{"batch_id": "B-5BD6BA0D42C8", "student_id": "S2026001", "trial_id": "T-E2959943FB3A", "confirmed_count": 1, "confirmed": [{"recognition_id": 3, "required_course_id": "R2", "combo_id": "C21", "record_ids": [1]}], "message": "整批确认成功；试算本身不占记录，此刻起相关外校记录被正式占用"}
+
+>>> GET /api/students/S2026001 -> HTTP 200
+  [PASS] 确认后 S2026001 抵认态为 {'R3': 'C31', 'R2': 'C21'}
+
+>>> GET /api/trials/T-E2959943FB3A -> HTTP 200
+  [PASS] 试算单状态已置为 confirmed
+
+>>> POST /api/trials/T-E2959943FB3A/confirm -> HTTP 409
+  [PASS] 重复确认同一试算被拒（409 TRIAL_ALREADY_CONFIRMED）
+
+==============================================================================
+场景二：S2026002 陈晨 —— 旧试算 T_old（R1→C12）事后遇到记录冲突
+==============================================================================
+
+>>> GET /api/students/S2026002 -> HTTP 200
+  [PASS] 初始已有种子确认 {'R3': 'C31'}（原有确认）
+    外校记录 ['MATH-EXT-01', 'MATH-EXT-02', 'ENG-EXT-01', 'CS-EXT-01', 'PHY-EXT-01']
+
+>>> POST /api/trials -> HTTP 201
+    请求: {"student_id": "S2026002", "tentative": [{"required_course_id": "R1", "combo_id": "C12"}]}
+  [PASS] 旧试算创建成功（当时 R1→C12 所需 MATH-EXT-01/02 均空闲）
+    旧试算 T-D1ED235E9A48：基线补修 120，带暂选 144，Δ+24
+  [PASS] 旧试算创建时暂选合规
+
+>>> POST /api/confirmations -> HTTP 201
+    请求: {"student_id": "S2026002", "selections": [{"required_course_id": "R2", "combo_id": "C21"}]}
+  [PASS] 期间另一批确认 R2→C21 成功（占用 MATH-EXT-01）
+
+>>> GET /api/trials/T-D1ED235E9A48 -> HTTP 200
+    旧试算复检：stale=True valid=False fingerprint eb212d3ca1fccc73 → 1b12460b424642cc
+      冲突预检：[RECORD_ALREADY_USED] 外校记录 MATH-EXT-01（高等数学（外校））已被确认抵认 R2→C21 占用，每条外校记录只能使用一次
+  [PASS] GET 旧试算已能检出状态过期与冲突
+  [PASS] 冲突原因包含 RECORD_ALREADY_USED（MATH-EXT-01 已被 R2→C21 占用）
+
+>>> POST /api/trials/T-D1ED235E9A48/confirm -> HTTP 409
+  [PASS] 确认旧试算被整批退回（HTTP 409 BATCH_INVALID）
+    退回明细错误码：["RECORD_ALREADY_USED"]
+    退回信息：本批抵认存在无效项，已整批退回；未写入任何确认，原有确认照旧
+  [PASS] 退回明细含 RECORD_ALREADY_USED
+  [PASS] 退回响应带旧试算 id
+
+>>> GET /api/students/S2026002 -> HTTP 200
+    冲突后 S2026002 确认态：{'R3': 'C31', 'R2': 'C21'}
+  [PASS] 旧试算的 R1→C12 未写入；种子 R3 与期间 R2 确认均照旧保留
+
+>>> GET /api/trials/T-D1ED235E9A48 -> HTTP 200
+  [PASS] 旧试算状态标记为 conflict
+
+==============================================================================
+附加：S2026001 混合批次 [R1→C11（记录已被占用，无效）, R4→C41（合法）]
+==============================================================================
+
+>>> POST /api/confirmations -> HTTP 409
+    请求: {"student_id": "S2026001", "selections": [{"required_course_id": "R1", "combo_id": "C11"}, {"required_course_id": "R4", "combo_id": "C41"}]}
+  [PASS] 混合批次被拒（409 BATCH_INVALID）
+    错误码：["RECORD_ALREADY_USED"]
+  [PASS] R1→C11 因 MATH-EXT-01 被 R2 占用而无效
+
+>>> GET /api/students/S2026001 -> HTTP 200
+  [PASS] 整批回退后合法的 R4→C41 也未写入（当前确认态 {'R3': 'C31', 'R2': 'C21'}）
+
+==============================================================================
+附加：每生最多 16 条外校记录
+==============================================================================
+
+>>> POST /api/students -> HTTP 201
+    请求: {"id": "S900001", "name": "上限测试生"}
+
+>>> GET /api/catalog -> HTTP 200
+  [PASS] 外校目录至少 17 个代码（实际 20），可测上限
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "ART-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "BIO-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "CHEM-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "CS-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "CS-EXT-02"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "CS-EXT-03"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "ECO-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "ENG-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "ENG-EXT-02"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "HIST-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "LAW-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "MATH-EXT-01"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "MATH-EXT-02"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "MATH-EXT-03"}
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "MGMT-EXT-01"}
+  [PASS] 前 15 条记录添加成功（15/15）
+
+>>> POST /api/students/S900001/records -> HTTP 409
+    请求: {"ext_code": "ART-EXT-01"}
+  [PASS] 同一外校课程代码重复添加被拒（RECORD_DUPLICATE）
+
+>>> POST /api/students/S900001/records -> HTTP 201
+    请求: {"ext_code": "PHY-EXT-01"}
+  [PASS] 第 16 条记录添加成功（达到上限）
+
+>>> POST /api/students/S900001/records -> HTTP 409
+    请求: {"ext_code": "PHY-EXT-02"}
+  [PASS] 第 17 条被拒（409 RECORD_LIMIT，最多 16 条）
+    上限拦截信息：每名学生最多 16 条外校修课记录，该生已有 16 条，不能再添加
+
+==============================================================================
+全部演示断言通过 ✅  （两个规定场景 + 整批退回 + 16 条上限均符合预期）
+==============================================================================

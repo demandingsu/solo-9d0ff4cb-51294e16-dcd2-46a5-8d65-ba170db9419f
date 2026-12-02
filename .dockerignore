@@ -1,0 +1,17 @@
+.git
+.gitignore
+.dockerignore
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+tests/
+scripts/
+docs/
+DELIVERY.md
+README.md
