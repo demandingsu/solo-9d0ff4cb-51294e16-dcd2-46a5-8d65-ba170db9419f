@@ -67,6 +67,23 @@ def build_plan(
     """
     start_mask = 0
     locked_cost = 0
+    # 防御性兜底：锁定项（已确认 + 老师暂选）之间不得共享外校记录，
+    # 即「每条记录只用一次」在锁定层也必须成立；正常调用方已在整批校验中拦截，
+    # 这里再拦一次，避免某条记录被同时算给两门必修（高数双算）。
+    locked_owner: dict[int, str] = {}
+    for req_id, opt in locked.items():
+        for rid in opt["record_ids"]:
+            if rid not in record_index:
+                raise ValueError(
+                    f"锁定项 {req_id}→{opt.get('combo_id')} 引用的记录 {rid} 已不在当前修课记录中"
+                )
+            owner = locked_owner.get(rid)
+            if owner is not None:
+                raise ValueError(
+                    f"外校记录 {rid} 被锁定项 {owner} 与 {req_id} 同时引用，"
+                    "每条外校记录只能用于一门必修"
+                )
+            locked_owner[rid] = req_id
     for req_id, opt in locked.items():
         start_mask |= _mask(opt, record_index)
         locked_cost += int(opt["makeup_hours"])

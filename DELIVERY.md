@@ -1,167 +1,179 @@
-# 交付报告：交换生抵认补修试算 API
+# 交付报告：试算单创建/查询一致性修复（外校抵认补修试算 API）
 
-交付时间：2026-12-02　工作区：`/workspace`（git 分支 `main`，基线提交 `1ebca78`，交付改动均为新增文件，未提交）
+交付时间：2026-12-02　工作区：`/workspace`（git 分支 `main`，基线提交 `6b02cc8`；本轮改动均在工作区，未提交）
 
-## 1. 需求对照与做成的功能
+## 1. 题目问题与根因
 
-| 需求 | 落地方式 | 状态 |
+题面描述的两类现象，复现后定位到同一类根因——**一次试算/复检内多次独立读库，状态在请求中途被改写，
+各步骤看到的不是同一时点的数据**：
+
+| 现象 | 根因（修复前） | 后果 |
 |---|---|---|
-| 用 FastAPI 做 API | FastAPI 应用 `app/main.py`，12 个路由，自动生成 OpenAPI 与 `/docs` Swagger UI | ✅ 实测 |
-| SQLite 存必修学时 | `required_courses.required_hours`（6 门必修，96/80/64/64/80/48） | ✅ |
-| 存各门认可的外校课组合 | `combos` + `combo_items`（6 门必修共 14 个组合，构件来自 20 个外校课程目录） | ✅ |
-| 存该生已修记录，最多 16 条 | `student_records`，应用层 `RECORD_LIMIT` 强制 + 测试；种子学生 8 条、5 条 | ✅ 实测第 17 条被拒 |
-| 每门必修只认一个组合 | `recognitions UNIQUE(student_id, required_course_id)` + 校验 `REQUIRED_ALREADY_CONFIRMED` | ✅ |
-| 每条外校记录只用一次 | `recognition_records UNIQUE(record_id)` + 校验 `RECORD_ALREADY_USED`/批内 `RECORD_CONFLICT_IN_BATCH` | ✅ |
-| 试算沿用已确认抵认 | 已确认项作为锁定项先占用记录与学时，两份方案都在其上优化 | ✅ 输出中可见 `[已确认] R3→C31` |
-| 比较有无老师暂选的各自最省补修清单与学时差 | `POST /api/trials` 返回 `baseline`、`with_tentative` 两份完整 plan（含 `makeup_list`）与 `comparison.delta_makeup_hours`、逐课差异 | ✅ 56 vs 96，Δ+40 |
-| 试算不占记录 | 试算只读 + 写 `trials` 快照表；不写 `recognitions/recognition_records`；实测试算后确认态不变、重复试算结论一致 | ✅ 测试 + 演示 |
-| 合规暂选即使增加补修也能确认 | 确认只校验合规（组合归属、记录存在、占用/冲突），不校验最优性；+40 的暂选成功确认 | ✅ 实测 201 |
-| 确认按当前记录核对，一项无效整批退回，原有确认照旧 | `validate_selections` 实时查库；`apply_batch` 单事务插入；失败抛 409 `BATCH_INVALID` 且不插入；旧试算置 `conflict` | ✅ 两个场景实测 |
-| Docker Compose 启动，/docs 演示 | `Dockerfile`（python:3.11-slim + uvicorn，含 HEALTHCHECK）、`docker-compose.yml`（端口 8000、`./data:/data` 卷、健康检查） | ⚠️ 产物完成并静态/等价验证；交付沙箱无 Docker 守护进程，未能实跑 compose（见第 4 节） |
-| 交付前查看实际改动 | 已执行 `git status`/文件树/日志审查；全部源码与测试在工作区 | ✅ |
-| 试一次「暂选导致多补课」 | 场景一，真实 HTTP 全链路 | ✅ 见 2.1 |
-| 试一次「旧试算遇到冲突」 | 场景二，真实 HTTP 全链路 | ✅ 见 2.2 |
+| 试算途中删掉暂选用到的记录，可能报 500 | `create_trial` 先 `validate_selections`（读库 A）再 `_run_comparison`（内部又 `state_for_planning` 读库 B）；两步之间记录被删，B 中 `record_index` 已无该 id，而暂选 option 仍持旧 id，`build_plan` 里 `records_by_id[rid]` 抛 `KeyError`（实测 `KeyError: 1`）→ 未被业务异常包装 → HTTP 500 | 删课撞创建 500 |
+| 试算有时把同一条高数同时算给两门课 | 锁定项（已确认 + 暂选）合并到 `build_plan` 时只按位或掩码，不检查锁定项之间是否共享记录；跨请求的确认/暂选一旦在快照缝隙里变化，同一记录可进入两门必修的锁定集（实测 `MATH-EXT-01` 同时出现在 R1、R2 的暂选项里，求解器不报错） | 一条记录双算 |
+| 过期提示与暂选是否可用可能时点不一致 | `get_trial` 里指纹（一次读库）与 `validate_selections`（再读一次库）分两次查询 | `stale` 与 `valid` 可能基于不同状态 |
+| 单上「起算依据」信息不足 | 旧 `base_state` 只存指纹、记录数与确认摘要，不含完整修课记录快照 | 无法在回看时还原创建时点 |
 
-附加能力：学生/记录增删、目录查询、旧试算快照与 `live_check` 指纹复检（`stale`）、
-直接整批确认端点、演示数据一键重置、统一错误体、17 个 pytest 用例、纯标准库演示脚本。
-
-## 2. 实测结果（均为本轮真实执行输出）
-
-### 2.0 自动化测试
-
-命令：`/tmp/gsb-venv/bin/python -m pytest tests/ -v`
-结果：**17 passed**（存档 `docs/pytest-run.txt`），覆盖：
-健康检查与 /docs、种子形态、场景一精确数字（56/96/40）、空试算、试算不占记录、
-更差暂选可确认与重复确认拒绝、混合批次原子回退、批内记录冲突、组合错配/缺记录、
-旧试算冲突全链路、状态未变旧试算仍可确认、16 条上限与重复、未知外校代码、
-已占用记录禁删、重置恢复、求解器全局最优单元测试。
-
-### 2.1 场景一：暂选导致多补课（真实服务 + `scripts/demo.py`，存档 `docs/demo-run.txt`，断言全过，退出码 0）
-
-数据（S2026001 林晓，8 条外校记录，已有种子确认 R3 大学英语→C31 占用 ENG-EXT-01）：
-
-- R1 高等数学A（必修 96）：C11={MATH-EXT-01 80h}→补 16；C12={MATH-EXT-01+MATH-EXT-02}→全覆盖
-- R2 工程数学（必修 80）：C21={MATH-EXT-01 80h}→**恰好全覆盖（老师想暂选的）**；C22={MATH-EXT-02 40h}→补 40
-- 两条数学记录在 R1/R2 的组合间构成争抢。
-
-**无暂选的全局最省方案（DP 精确解，56 学时）：**
-
-| 必修 | 选择 | 抵认 | 补修 |
-|---|---|---|---|
-| R1 高等数学A | C11（用 MATH-EXT-01） | 80 | **16** |
-| R2 工程数学 | C22（用 MATH-EXT-02） | 40 | **40** |
-| R3 大学英语 | C31（已确认锁定） | 64 | 0 |
-| R4 程序设计基础 | C42（CS-01+CS-02） | 64 | 0 |
-| R5 大学物理 | C51 | 80 | 0 |
-| R6 思政 | C61 | 48 | 0 |
-| **合计** | | 376/432 | **56** |
-
-**老师暂选 R2→C21（强制占用 MATH-EXT-01）后：** R1 的 C11/C12 都因记录冲突不可选，只能不抵认全补 96；
-R2 自身补 0。合计 **96 学时**。
+修复前缺陷复现脚本（工作区外 `/tmp/gsb-repro/repro_before.py`）真实输出：
 
 ```
-学时差：带暂选 96 - 基线 56 = +40 学时
-课程差异 R1 高等数学A：C11 补修 16 → 无组合 补修 96 (Δ+80)
-课程差异 R2 工程数学：C22 补修 40 → C21 补修 0 (Δ-40)
-[PASS] 基线最省补修 = 56 学时
-[PASS] 带暂选补修 = 96 学时
-[PASS] 学时差 = +40（暂选导致多补 40 学时）
-[PASS] 标记 tentative_causes_more=true
+[repro1] 复现 500 根因：KeyError: 1
+[repro2] 重叠锁定未被拦截，暂选项占用记录 = [('MATH-EXT-01',), ('MATH-EXT-01',)] （MATH-EXT-01 被两门课同时使用）
 ```
 
-该暂选合规（组合属于 R2、记录存在且未被确认占用、批内无冲突），
-`POST /api/trials/T-E2959943FB3A/confirm` → **201**，批次 `B-5BD6BA0D42C8`，
-确认后学生抵认态 `{R3:C31, R2:C21}`；再次确认同一试算 → 409 `TRIAL_ALREADY_CONFIRMED`。
-试算之后、确认之前查询，确认态始终只有 R3，证明**试算不占记录**。
+## 2. 修复内容
 
-### 2.2 场景二：旧试算遇到冲突（同一次演示运行）
+### 2.1 单一数据库快照贯穿试算/复检（核心）
 
-S2026002 陈晨（5 条记录，种子确认 R3→C31）：
+`app/service.py` 新增两个事务上下文：
 
-1. `POST /api/trials` 暂选 `R1→C12`（需 MATH-EXT-01 + MATH-EXT-02）→ 201，旧试算 `T-D1ED235E9A48`，
-   创建时 `live_check.valid=true`（该试算自身对比：基线 120、带暂选 144、Δ+24）。
-2. 事后 `POST /api/confirmations` 提交 `R2→C21`（只引用 MATH-EXT-01）→ 201，
-   该记录被新确认正式占用。
-3. `GET /api/trials/T-D1ED235E9A48`：
-   `stale=True`（指纹 `eb212d3ca1fccc73 → 1b12460b424642cc`）、`valid=False`，
-   预检错误 `[RECORD_ALREADY_USED] 外校记录 MATH-EXT-01 已被确认抵认 R2→C21 占用`。
-4. `POST /api/trials/T-D1ED235E9A48/confirm` → **HTTP 409 `BATCH_INVALID`**，
-   `details.errors=[RECORD_ALREADY_USED]`，响应带旧试算 id 与 `existing_confirmations`；
-   试算单状态置为 `conflict`。
-5. 再查学生：确认态为 `{R3:C31（种子原有）, R2:C21（期间新批）}`，
-   **旧试算的 R1→C12 未写入**——整批退回、原有确认照旧得到验证。
+- `snapshot(conn)`：只读 deferred 事务，事务内全部 SELECT 处于同一快照、持共享锁，
+  期间其他连接的写入被阻塞，结束即回滚释放（只读，不改数据）。
+- `write_tx(conn)`：`BEGIN IMMEDIATE` 立即写事务，先拿 RESERVED 锁再读再写，提交/回滚由上下文负责。
 
-### 2.3 原子退回与上限的附加实测
+改造后的关键路径**全程只装载一次状态、之后只复用内存 state，不再回库**：
 
-- S2026001 混合批 `[R1→C11（MATH-EXT-01 已被 R2 占用，无效）, R4→C41（合法）]`
-  → 409 `BATCH_INVALID`，错误码 `RECORD_ALREADY_USED`；回查确认态仍为 `{R3:C31, R2:C21}`，
-  **合法的 R4 也未写入**（整批原子）。
-- 新学生 S900001：连续加 15 条 → 重复代码 `ART-EXT-01` 被 409 `RECORD_DUPLICATE`；
-  第 16 条（PHY-EXT-01）201；第 17 条（PHY-EXT-02）→ 409 `RECORD_LIMIT`
-  「每名学生最多 16 条外校修课记录，该生已有 16 条」。
-- 服务运行日志（uvicorn）全程无 traceback / 500；容器 HEALTHCHECK 同款命令实测退出码 0；
-  以 `DB_PATH=/tmp/gsb-docker-sim/data/credit.db` 按容器方式启动（8001 端口），
-  自动建目录、建表、播种成功（2 学生各 8/5 条记录、各 1 条种子确认）。
-- 演示脚本总计 30+ 条断言全部 PASS，进程退出码 0。
+- `create_trial`：在单个 `write_tx` 内依次完成
+  「`state_for_planning` 装载 → `validate_selections` 暂选核对 → `run_comparison` 产出基线与带暂选
+  两份清单 → `base_state_from_state` 起算依据 → 插入 trials 表」。暂选核对、两份清单、起算依据
+  严格来自同一份已提交的修课记录与已确认抵认。
+- `get_trial`：在单个 `snapshot` 内同时计算指纹与暂选复检，`live_check.stale` 与
+  `live_check.valid` 取自同一时点；回看返回的 `result`/`base_state` 永远是创建时保存的原清单与依据。
+- `confirm_selections` / `confirm_trial`：核对与整批写入放进同一个 `write_tx`；
+  试算单置 `conflict` 属于试算元数据、不属于被退回的确认批，改为外层事务回滚后用独立事务提交
+  （内部信号 `_TrialConflict`），保证「一项无效整批退回、原有确认照旧」且旧单状态正确落库。
+- `add_record` / `delete_record` / `create_student`：统一纳入 `write_tx`，
+  与试算快照互斥；删记录在记录已不存在时返回业务 404 `RECORD_NOT_FOUND`，不会 500。
 
-### 2.4 静态与配置核查
+### 2.2 校验/求解改为纯函数复用同一 state
 
-- `docker-compose.yml` 通过 PyYAML 解析：服务 `credit-api`、`build .`、端口 `8000:8000`、
-  `DB_PATH=/data/credit.db`、卷 `./data:/data`、healthcheck 齐全。
-- `GET /docs` 返回 200 且页面含 Swagger 标识；`GET /openapi.json` 列出全部 12 个路径。
-- 交付文件树（除 `.git`、缓存与被忽略的 `data/*.db`）：
-  `Dockerfile  docker-compose.yml  requirements.txt  pytest.ini  README.md  DELIVERY.md
-  .dockerignore  .gitignore  app/（7 个模块）  app/routers/api.py  scripts/demo.py
-  tests/test_api.py  docs/demo-run.txt  docs/pytest-run.txt`。
+- `validate_selections(state, selections)`：签名由传连接改为传已装载 state，整批核对不再回库。
+- `run_comparison(state, ...)`：替代旧 `_run_comparison(conn, ...)`，基线与带暂选清单在同一 state 上求解；
+  **暂选无效时仍照常返回基线 `makeup_list` 与 `creation_errors` 原因**，`with_tentative/comparison` 置 null。
+- `state_fingerprint_from_state(state)`：指纹直接对内存 state 计算，规范化 JSON 结构与旧 SQL 版
+  逐字段对齐（实测同一数据两版指纹完全相同，旧试算单可继续比对，无数据迁移）。
+- `base_state_from_state(state)`：起算依据扩充为创建时点的完整修课记录快照（id/代码/名称/学时/学期）
+  与已确认抵认快照（含占用记录 id 与外校课程代码）+ 指纹 + 计数。
+- `state_for_planning` 内已确认抵认只查询一次，锁定项、占用映射、指纹、起算依据全部复用这份数据，
+  顺带消除了原先每生 N+1 次的占用查询。
 
-## 3. 怎么复现
+### 2.3 求解层兜底：禁止锁定项共享记录
+
+`app/solver.py` 的 `build_plan` 在合并锁定掩码前逐记录检查：同一 `record_id` 若被两个锁定项
+（已确认/暂选）引用，或锁定项引用了已不存在的记录，立即抛 `ValueError` 而不是静默双算。
+正常业务路径已由整批校验（`RECORD_CONFLICT_IN_BATCH` / `RECORD_ALREADY_USED`）拦截，
+此守卫是深度防御，对应单元测试 `test_solver_rejects_overlapping_locked_records`。
+
+### 2.4 连接生命周期：修复并发下被掩盖成 500 的业务错误
+
+真实 HTTP 并发压测时暴露一个连接层问题：FastAPI/Starlette 用线程池执行同步端点，
+依赖 `get_conn` 的清理 `conn.close()` 可能被调度到与建连不同的工作线程；sqlite3 默认
+`check_same_thread=True` 会在此刻抛 `sqlite3.ProgrammingError`，把已经正确生成的业务 4xx
+（如并发删记录的 `RECORD_NOT_FOUND`）掩盖成 HTTP 500。本服务每请求一个连接、从不跨请求共享，
+并发安全由 SQLite 锁与 service 层事务保证，因此在 `app/db.py` 的 `connect()` 中设置
+`check_same_thread=False`（附注释说明口径），业务错误得以按原状态码返回，连接仍由请求依赖正常关闭。
+
+### 2.4 不变的业务口径
+
+- 试算只写 `trials` 表，全仓只有确认路径 `apply_batch` 写 `recognition_records`——**试算仍不占用记录**。
+- 每门必修一个组合、每条记录只用一次、更差但合规的暂选可确认、整批原子退回、16 条上限等规则与错误码保持不变。
+- 数据库表结构、API 路径与请求/响应主体字段保持兼容（`base_state` 为增量字段，旧字段不删）。
+
+## 3. 实测结果（均为本轮真实执行）
+
+### 3.1 自动化测试：23 passed（原 17 个全保留 + 新增 6 个）
+
+命令：`PYTHONPATH=/tmp/gsb-libs:/workspace python3 -m pytest tests/ -v`
+存档：`docs/pytest-run.txt`。新增用例：
+
+| 用例 | 覆盖点 |
+|---|---|
+| `test_trial_create_survives_concurrent_record_delete` | 20 轮双线程「删 MATH-EXT-01」撞「建 R2→C21 试算」：无任何非业务异常/无 5xx，删除恰好成功一次；删除落定后确定性地再建一单，暂选无效但基线清单与 `RECORD_MISSING` 原因照常返回 |
+| `test_trial_query_keeps_snapshot_and_consistent_live_check` | 删记录后回看旧单：原清单（Δ40）与起算依据（8 条记录快照）保留；`stale=true` 与 `valid=false` 同一时点成立 |
+| `test_trial_query_never_errors_under_concurrent_confirmation` | 确认撞查单（service 层每线程独立连接）：查单全程成功，确认落定后 `stale/valid` 同时点翻转，原清单 Δ24 不变 |
+| `test_http_concurrent_delete_and_create_never_500` | **真实 HTTP 层**双线程并发删/建：任何请求都不返回 5xx（含连接跨线程清理），删除恰好成功一次，删后新单 201 且给基线 |
+| `test_one_record_never_double_counted_across_trial_and_confirmation` | 同批双算 → 409 `RECORD_CONFLICT_IN_BATCH`；先确认 R2 再认 R1 → 409 `RECORD_ALREADY_USED`，确认态不被污染 |
+| `test_solver_rejects_overlapping_locked_records` | 求解器对重叠锁定项显式 `ValueError` |
+
+并发用例分两层：service 层用「每线程独立连接 + 真实文件 SQLite」触发数据库锁竞争；
+HTTP 层经 TestClient 走完整请求/依赖生命周期（`check_same_thread=False` 后稳定无 500）。
+全部并发用例已连续压测 15 轮无抖动（并发阶段只断言健壮性与最终一致状态，不依赖线程调度时序）。
+
+### 3.2 端到端演示：47 条断言全 PASS，退出码 0
+
+以与容器 `CMD` 完全相同的 `uvicorn app.main:app --host 127.0.0.1 --port 8000`
+（`DB_PATH` 指向独立目录）起真实 HTTP 服务，运行 `python3 scripts/demo.py`，
+存档 `docs/demo-run.txt`。脚本在原有两个规定场景之外新增三段修复回归：
+
+- 回归 A 删课撞创建（并发 30 次请求）：连续 3 轮演示服务端日志均无 5xx、无 Traceback；
+  单轮状态码统计约为 `200/201/404/409` 四类，其中 404 均为记录删除成功后的重复删除业务响应。
+- 回归 B 确认撞查单（并发查单 + 一次确认）：查单全程 200，确认后
+  `stale=true, valid=false`、原因 `RECORD_ALREADY_USED`，原清单学时差 24 与起算依据 5 条记录快照不变。
+- 回归 C 双算拦截：同批 R1→C11 与 R2→C21 抢 `MATH-EXT-01` → 409 整批退回，确认态不变。
+
+原规定场景数字未回归：场景一基线 56 / 带暂选 96 / Δ+40、更差暂选 201 确认、重复确认 409；
+场景二旧试算事后冲突 → 409 `BATCH_INVALID`、状态 `conflict`、原有确认照旧。
+
+### 3.3 指纹兼容与容器式初始化
+
+- 内联旧 SQL 指纹算法与新内存实现对同一库比对：`73336b9a133749ac == 73336b9a133749ac`，旧单无缝可比。
+- 以全新 `DB_PATH` 起第二个实例（8001 端口）模拟容器内空 `/data`：自动建目录、建表、播种成功
+  （2 学生各 8/5 条记录、各 1 条种子确认），启动日志无异常。
+- `GET /docs` → 200 Swagger UI；`GET /openapi.json` 列出 12 个路径；`/health` → 200。
+- `docker-compose.yml` 经 PyYAML 解析：服务 `credit-api`、`8000:8000`、`DB_PATH=/data/credit.db`、
+  卷 `./data:/data`、healthcheck 齐全；Dockerfile `CMD` 即本轮实测启动命令。
+
+## 4. 怎么复现
 
 ```bash
 # 有 Docker 的环境（验收推荐）
 docker compose up --build
 # 浏览器打开 http://localhost:8000/docs，按 README 第三节点击；或另开终端：
-python3 scripts/demo.py            # 自动重置并跑完两个规定场景，退出码 0
+python3 scripts/demo.py            # 自动重置并跑完全部场景与修复回归，退出码 0
 
-# 无 Docker 的环境（本轮实测方式）
-python3 -m venv /tmp/gsb-venv && /tmp/gsb-venv/bin/pip install -r requirements.txt \
-  pytest httpx
-/tmp/gsb-venv/bin/python -m uvicorn app.main:app --app-dir /workspace --port 8000 &
+# 无 Docker 的环境（本轮实测方式；本机无 pip/venv，依赖装在独立目录 /tmp/gsb-libs）
+PYTHONPATH=/tmp/gsb-libs:/workspace python3 -m uvicorn app.main:app --port 8000 &
 python3 scripts/demo.py
-/tmp/gsb-venv/bin/python -m pytest tests/ -v
+PYTHONPATH=/tmp/gsb-libs:/workspace python3 -m pytest tests/ -v
 ```
 
-## 4. 余项与已知限制（如实说明）
+## 5. 改动文件清单
 
-1. **未在本沙箱实跑 Docker Compose**：环境内没有 `docker`/`podman` 二进制、
-   没有 `/var/run/docker.sock`，且 `unshare -Ur` 被拒（无 user namespace），
-   无法启动容器守护进程。已做的等价验证：① 用 Dockerfile 同一启动命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000`（本地以 127.0.0.1）真实起服务；
-   ② 用 `DB_PATH` 指向全新路径模拟容器内 `/data` 初始化与播种；
-   ③ 校验 compose YAML 与 healthcheck 命令；④ 全部 API 剧情经真实 HTTP 验证。
-   Docker 构建本身（`pip install` 拉取基础镜像与依赖）需在有 Docker 的验收环境执行；
-   依赖均为 PyPI 主流 wheel，Dockerfile 为标准写法，预期一次通过。
-2. **学时口径是显式建模选择**：当前把「组合抵认」按记录学时合计、必修学时封顶，
-   补修量=学时缺口（因此能输出学时差与补修学时清单）。若教务口径是「整门必修要么认要么不认」，
-   只需把 `solver.make_option` 中的 `makeup_hours` 改为 `0`（覆盖）或 `required_hours`
-   （不覆盖），DP、API、确认流程均不变。
-3. **Swagger UI 静态资源默认走 jsDelivr CDN**（FastAPI 默认行为）：
-   纯离线浏览器打开 `/docs` 时交互界面的 JS/CSS 可能加载不出，但 `/openapi.json` 与
-   所有 API 不受影响，`scripts/demo.py` 与 curl 可完整演示；如需完全离线可再加
-   `swagger-ui-dist` 本地挂载（当前未做，避免引入额外打包复杂度）。
-4. **无鉴权/多用户**：按题面做的是教务内网演示 API；`/api/admin/reset-demo` 可清空数据，
-   生产化前应加认证与角色（教务确认权限）、操作审计，并把重置端点关掉或加权限。
-5. **并发确认**：单进程 SQLite + 校验后事务 + 唯一约束兜底；高并发下两个批次同时确认
-   同一记录时，败者会收到 409 `BATCH_CONFLICT`（整批回滚），不会产生脏数据，
-   但未做队列化/乐观锁重试；对选课季教务老师低频操作足够。
-6. **记录与组合按外校课程代码精确匹配**，且同一学生同一 `ext_code` 仅一条记录
-   （归一化成绩单）；若需要同一外校课多次修读/多学期多条，可放宽唯一约束并在
-   组合解析中增加选择规则（当前 16 条上限仍由计数保证）。
-7. 演示库在实测后已调用重置接口回到种子态；交付工作区中的 `data/credit.db`
-   为本地运行产物且被 `.gitignore` 忽略，容器首次启动（或删除该文件）会自动重建播种。
+| 文件 | 改动 |
+|---|---|
+| `app/service.py` | 新增 `snapshot`/`write_tx` 事务上下文；状态只装载一次并全链路复用；指纹/起算依据改为基于内存 state；试算创建、查单、确认、记录增删全部纳入单事务；冲突单状态独立事务落库 |
+| `app/db.py` | `connect()` 增加 `check_same_thread=False`，修复线程池跨线程关闭连接把业务 4xx 掩盖成 500 的问题（每请求独立连接，并发仍由 SQLite 锁保证） |
+| `app/solver.py` | `build_plan` 增加锁定项共享记录/失效记录的显式拦截（防双算兜底） |
+| `tests/test_api.py` | 17 → 23 个用例，新增删课撞创建（service + HTTP 两层）、确认撞查单、回看快照一致性、双算拦截、求解器守卫 6 个回归用例 |
+| `scripts/demo.py` | 新增修复回归 A/B/C 三段并发与快照剧情（断言由 30+ 增至 47 条） |
+| `README.md` | 更新规则摘要、API 一览、手工演示路径与「单一快照一致性」口径说明 |
+| `docs/demo-run.txt`、`docs/pytest-run.txt` | 替换为本轮真实输出存档 |
 
-## 5. 结论
+未改动：`app/schemas.py`、`app/errors.py`、`app/seed.py`、`app/main.py`、
+`app/routers/api.py`、`Dockerfile`、`docker-compose.yml`、`requirements.txt`、`pytest.ini`。
 
-题面要求的核心闭环已全部实现并经真实 HTTP 与自动化测试双重验证：
-**试算（不占记录、沿用已确认、双方案最省清单 + 学时差）→ 老师更差但合规的暂选可确认
-→ 确认时按当前记录整批核对、一项无效全批退回且原有确认照旧 → 旧试算冲突可被检出并拒绝**；
-两个指定剧情均按预期产生 `+40 学时` 的多补课结论与 `409 RECORD_ALREADY_USED` 的旧试算冲突。
+## 6. 余项与已知限制（如实说明）
+
+1. **本沙箱仍无 Docker 守护进程**（无 `docker`/`podman`、无 `/var/run/docker.sock`），
+   未能实跑 `docker compose up`；已用与容器 `CMD` 相同的 uvicorn 命令起真实 HTTP 服务、
+   用全新 `DB_PATH` 模拟容器初始化、解析校验 compose YAML 与 healthcheck，全部 API 剧情经真实 HTTP 验证。
+2. **并发模型依赖 SQLite 单库锁**：当前为 rollback journal（`PRAGMA journal_mode=delete`），
+   写事务串行、读快照在写期间等待；连接 `timeout=15s`。高并发教务低频操作足够，
+   若未来改成 WAL 或多进程部署，需复测锁等待（事务边界与唯一约束兜底逻辑不变）。
+3. 并发测试分两层编排：service 层用每线程独立连接验证数据库锁竞争与业务正确性，
+   HTTP 层经 TestClient 验证完整请求/依赖生命周期；`check_same_thread=False` 后两层均稳定，
+   连续 15 轮压测无抖动。生产形态本身就是每请求一连接、请求内不跨线程共享游标。
+4. 求解器守卫抛 `ValueError` 属于「不应到达」的深度防御：正常请求已在整批校验阶段被
+   409 业务错误拦截；若未来有新调用方绕过 service 直接调 solver，该异常会被 FastAPI 兜底为 500，
+   届时可再加一层业务错误映射（当前无此调用路径）。
+5. Swagger UI 静态资源默认走 jsDelivr CDN（FastAPI 默认）；纯离线环境界面 JS/CSS 可能加载不出，
+   `/openapi.json` 与全部 API、`scripts/demo.py` 不受影响。
+6. 无鉴权/多用户、学时按记录合计封顶的建模选择等历史限制维持不变，详见上一版交付说明。
+
+## 7. 结论
+
+题面要求的修复点全部落地并经真实 HTTP、并发线程与自动化测试三重验证：
+**试算单创建/查询改为单一数据库快照，暂选核对、两份补修清单与单上起算依据同源；
+删课撞创建不再 500（暂选无效照常给基线清单与原因）；一条高数记录无法再被同时算给两门课；
+回看旧单保留原清单，stale 与 valid 按同一时点判断；试算仍不占用记录。**
+23 个 pytest 用例与 47 条演示断言全部通过（并发用例 15 轮压测无抖动），服务端零 5xx、零 Traceback。

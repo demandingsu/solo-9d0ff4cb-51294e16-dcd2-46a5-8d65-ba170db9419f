@@ -1,6 +1,8 @@
 """端到端 API 测试：用临时 SQLite + TestClient，每个用例独立播种。"""
 from __future__ import annotations
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -307,6 +309,264 @@ def test_reset_demo_restores_seed(client):
     assert {g["required_course_id"] for g in stu["recognitions"]} == {"R3"}
 
 
+# ---------------------------------------------------------------- 修复回归：快照一致与并发竞态
+
+def _record_id(client, student_id, ext_code):
+    stu = client.get(f"/api/students/{student_id}").json()
+    return next(r["id"] for r in stu["records"] if r["ext_code"] == ext_code)
+
+
+def _thread_conn(db_path):
+    """每个工作线程独立连接（生产中每请求一连接），真实触发 SQLite 锁竞争。"""
+    from app.db import connect
+    return connect(db_path)
+
+
+def test_trial_create_survives_concurrent_record_delete(tmp_path, monkeypatch):
+    """删课撞上创建：并发删除暂选引用的记录，创建绝不抛错（旧版 KeyError→500），结论自洽。"""
+    from app import service
+    from app.db import connect, init_db
+    from app.schemas import TrialCreate
+    from app.seed import seed_database
+
+    db_path = tmp_path / "race1.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    boot = connect(db_path)
+    init_db(boot)
+    seed_database(boot)
+    boot.close()
+
+    barrier = threading.Barrier(2)
+    outcomes: list = []
+
+    def create_trial():
+        conn = _thread_conn(db_path)
+        barrier.wait()
+        try:
+            for _ in range(20):
+                try:
+                    body = service.create_trial(conn, TrialCreate(
+                        student_id="S2026001",
+                        tentative=[{"required_course_id": "R2", "combo_id": "C21"}],
+                    ))
+                    outcomes.append(("trial", 201, body))
+                except Exception as exc:  # noqa: BLE001
+                    outcomes.append(("trial", "EXC", repr(exc)))
+        finally:
+            conn.close()
+
+    def delete_record():
+        conn = _thread_conn(db_path)
+        barrier.wait()
+        try:
+            rid = next(r["id"] for r in service.student_detail(conn, "S2026001")["records"]
+                       if r["ext_code"] == "MATH-EXT-01")
+            for _ in range(20):
+                try:
+                    service.delete_record(conn, "S2026001", rid)
+                    outcomes.append(("delete", 200, None))
+                except Exception as exc:  # noqa: BLE001
+                    # 记录首次删除成功后，后续重试只应得到业务 404（RECORD_NOT_FOUND），
+                    # 绝不允许 KeyError/OperationalError 之类的 500
+                    from app.errors import APIError
+                    if isinstance(exc, APIError) and exc.code == "RECORD_NOT_FOUND":
+                        outcomes.append(("delete", 404, None))
+                    else:
+                        outcomes.append(("delete", "EXC", repr(exc)))
+        finally:
+            conn.close()
+
+    t1 = threading.Thread(target=create_trial)
+    t2 = threading.Thread(target=delete_record)
+    t1.start(); t2.start(); t1.join(); t2.join()
+
+    # 并发阶段只断言健壮性：绝不允许非业务异常（旧版 KeyError→500 根因）或锁错误；
+    # 试算创建全部成功，删除恰好成功一次（SQLite 写串行，不假设两者的先后时序）
+    assert all(s != "EXC" for _, s, _ in outcomes), outcomes
+    assert all(kind != "trial" or s == 201 for kind, s, _ in outcomes)
+    assert sum(1 for kind, s, _ in outcomes if kind == "delete" and s == 200) == 1
+
+    # 删除已落定后再确定性地建一张试算单：暂选失效，但基线清单与原因照常返回
+    check_conn = _thread_conn(db_path)
+    try:
+        body = service.create_trial(check_conn, TrialCreate(
+            student_id="S2026001",
+            tentative=[{"required_course_id": "R2", "combo_id": "C21"}],
+        ))
+    finally:
+        check_conn.close()
+    assert body["live_check"]["valid"] is False
+    assert body["result"]["with_tentative"] is None
+    assert body["result"]["baseline"]["makeup_list"]
+    assert any(e["code"] == "RECORD_MISSING"
+               for e in body["result"]["creation_errors"])
+
+
+def test_trial_query_keeps_snapshot_and_consistent_live_check(client):
+    """回看旧试算：原清单/起算依据保留；stale 与 valid 同一时点、互不矛盾。"""
+    t = client.post("/api/trials", json={
+        "student_id": "S2026001",
+        "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+    }).json()
+    tid = t["trial_id"]
+    assert t["base_state"]["record_count"] == 8
+    assert len(t["base_state"]["records"]) == 8
+    assert [c["combo_id"] for c in t["base_state"]["confirmed"]] == ["C31"]
+
+    rid = _record_id(client, "S2026001", "MATH-EXT-01")
+    assert client.delete(f"/api/students/S2026001/records/{rid}").status_code == 200
+
+    g = client.get(f"/api/trials/{tid}").json()
+    # 原清单与起算依据原样保留
+    assert g["result"]["comparison"]["delta_makeup_hours"] == 40
+    assert g["base_state"]["record_count"] == 8
+    # stale 与 valid 来自同一快照：这里同时成立（状态已变且暂选已不可用）
+    lc = g["live_check"]
+    assert lc["stale"] is True and lc["valid"] is False
+    assert any(e["code"] == "RECORD_MISSING" for e in lc["errors"])
+
+
+def test_trial_query_never_errors_under_concurrent_confirmation(tmp_path, monkeypatch):
+    """确认撞上查单：并发确认与反复查单，查单始终成功，stale/valid 同时点判断。"""
+    from app import service
+    from app.db import connect, init_db
+    from app.schemas import ConfirmBatchIn, TrialCreate
+    from app.seed import seed_database
+
+    db_path = tmp_path / "race2.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    boot = connect(db_path)
+    init_db(boot)
+    seed_database(boot)
+    c0 = _thread_conn(db_path)
+    tid = service.create_trial(c0, TrialCreate(
+        student_id="S2026002",
+        tentative=[{"required_course_id": "R1", "combo_id": "C12"}],
+    ))["trial_id"]
+    c0.close()
+
+    barrier = threading.Barrier(2)
+    query_results: list = []
+    stop = threading.Event()
+
+    def query_loop():
+        conn = _thread_conn(db_path)
+        barrier.wait()
+        try:
+            while not stop.is_set():
+                try:
+                    body = service.get_trial(conn, tid)
+                    query_results.append(("ok", body))
+                except Exception as exc:  # noqa: BLE001
+                    query_results.append(("EXC", repr(exc)))
+        finally:
+            conn.close()
+
+    def confirm_once():
+        conn = _thread_conn(db_path)
+        barrier.wait()
+        try:
+            return service.confirm_selections(conn, ConfirmBatchIn(
+                student_id="S2026002",
+                selections=[{"required_course_id": "R2", "combo_id": "C21"}],
+            ))
+        finally:
+            conn.close()
+
+    tq = threading.Thread(target=query_loop)
+    tq.start()
+    confirmed = confirm_once()
+    stop.set()
+    tq.join()
+
+    assert confirmed["confirmed_count"] == 1
+    assert query_results and all(kind == "ok" for kind, _ in query_results), query_results
+    # 确认落定后的查单必然检出同一时点的过期与不可用
+    last = query_results[-1][1]["live_check"]
+    assert last["stale"] is True and last["valid"] is False
+    assert any(e["code"] == "RECORD_ALREADY_USED" for e in last["errors"])
+    # 原清单始终保留
+    assert query_results[-1][1]["result"]["comparison"]["delta_makeup_hours"] == 24
+
+
+def test_http_concurrent_delete_and_create_never_500(client):
+    """HTTP 层并发：删课撞创建，任何请求都不得返回 5xx（含连接跨线程清理问题）。"""
+    stu = client.get("/api/students/S2026001").json()
+    rid = next(r["id"] for r in stu["records"] if r["ext_code"] == "MATH-EXT-01")
+    barrier = threading.Barrier(2)
+    statuses: list[tuple[str, int]] = []
+
+    def create_loop():
+        barrier.wait()
+        for _ in range(15):
+            r = client.post("/api/trials", json={
+                "student_id": "S2026001",
+                "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+            })
+            statuses.append(("trial", r.status_code))
+
+    def delete_loop():
+        barrier.wait()
+        for _ in range(15):
+            r = client.delete(f"/api/students/S2026001/records/{rid}")
+            statuses.append(("delete", r.status_code))
+
+    t1 = threading.Thread(target=create_loop)
+    t2 = threading.Thread(target=delete_loop)
+    t1.start(); t2.start(); t1.join(); t2.join()
+
+    assert all(s < 500 for _, s in statuses), statuses
+    assert sum(1 for k, s in statuses if k == "delete" and s == 200) == 1
+    # 删除落定后的新建试算单：暂选无效但仍 201 且给基线
+    later = [client.post("/api/trials", json={
+        "student_id": "S2026001",
+        "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+    }).json()]
+    assert later[0]["live_check"]["valid"] is False
+    assert later[0]["result"]["with_tentative"] is None
+    assert later[0]["result"]["baseline"]["makeup_list"]
+
+
+def test_one_record_never_double_counted_across_trial_and_confirmation(client):
+    """高数记录不得同时算给两门课：试算暂选占用后，另一门的确认必须被拒。"""
+    # 试算暂选 R2→C21（占用 MATH-EXT-01），不写确认、不占记录
+    t = client.post("/api/trials", json={
+        "student_id": "S2026001",
+        "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+    })
+    assert t.status_code == 201
+    stu = client.get("/api/students/S2026001").json()
+    assert {g["required_course_id"] for g in stu["recognitions"]} == {"R3"}
+
+    # 同批两门必修抢同一条高数记录 → 批内冲突，整批退回
+    r = client.post("/api/confirmations", json={
+        "student_id": "S2026001",
+        "selections": [
+            {"required_course_id": "R1", "combo_id": "C11"},
+            {"required_course_id": "R2", "combo_id": "C21"},
+        ],
+    })
+    assert r.status_code == 409
+    codes = [e["code"] for e in err(r)["details"]["errors"]]
+    assert "RECORD_CONFLICT_IN_BATCH" in codes
+
+    # 先确认 R2→C21，再试 R1→C11：同一条记录的第二次使用被拒，绝不双算
+    t2 = client.post("/api/trials", json={
+        "student_id": "S2026001",
+        "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+    }).json()
+    assert client.post(f"/api/trials/{t2['trial_id']}/confirm").status_code == 201
+    again = client.post("/api/confirmations", json={
+        "student_id": "S2026001",
+        "selections": [{"required_course_id": "R1", "combo_id": "C11"}],
+    })
+    assert again.status_code == 409
+    assert any(e["code"] == "RECORD_ALREADY_USED"
+               for e in err(again)["details"]["errors"])
+    stu = client.get("/api/students/S2026001").json()
+    assert {g["required_course_id"] for g in stu["recognitions"]} == {"R2", "R3"}
+
+
 # ---------------------------------------------------------------- 求解器纯函数
 
 def test_solver_prefers_global_optimum_over_greedy():
@@ -343,3 +603,27 @@ def test_solver_prefers_global_optimum_over_greedy():
     plan2 = build_plan(courses, options, record_index, locked,
                       {"RB": "tentative"}, records_by_id)
     assert plan2["totals"]["makeup_hours"] == 96
+
+
+def test_solver_rejects_overlapping_locked_records():
+    """锁定项之间共享记录（一条记录算两门课）必须显式报错，不得静默双算。"""
+    import pytest as _pt
+    from app.solver import build_plan
+
+    courses = [
+        {"id": "RA", "code": "A1", "name": "必修A", "required_hours": 96},
+        {"id": "RB", "code": "B1", "name": "必修B", "required_hours": 80},
+    ]
+    r1 = {"id": 1, "ext_code": "X1", "name": "外A", "hours": 80, "term": None}
+    records_by_id = {1: r1}
+    record_index = {1: 0}
+
+    def opt(cid, rids):
+        return {"combo_id": cid, "combo_name": cid, "record_ids": rids,
+                "credited_hours": 80, "makeup_hours": 0}
+
+    options = {"RA": [opt("A", [1])], "RB": [opt("B", [1])]}
+    with _pt.raises(ValueError, match="只能用于一门必修"):
+        build_plan(courses, options, record_index,
+                   {"RA": options["RA"][0], "RB": options["RB"][0]},
+                   {"RA": "tentative", "RB": "tentative"}, records_by_id)

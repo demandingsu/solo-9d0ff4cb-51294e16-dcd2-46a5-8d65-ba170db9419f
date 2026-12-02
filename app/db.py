@@ -26,7 +26,11 @@ def db_path() -> Path:
 def connect(path: Path | str | None = None) -> sqlite3.Connection:
     path = Path(path) if path else db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=15)
+    # check_same_thread=False：每请求一个连接、不跨请求共享，并发安全由 SQLite 锁与
+    # service 层事务保证；关闭该检查是为了兼容 FastAPI/Starlette 线程池——同步端点的
+    # 依赖清理（conn.close()）可能被调度到与建连不同的工作线程，默认检查会把正常的
+    # 业务 4xx 掩盖成 500（sqlite3.ProgrammingError）。
+    conn = sqlite3.connect(str(path), timeout=15, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")

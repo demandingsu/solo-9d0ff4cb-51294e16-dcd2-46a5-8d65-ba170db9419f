@@ -1,33 +1,39 @@
 ============================= test session starts ==============================
-platform linux -- Python 3.11.2, pytest-9.2.0, pluggy-1.7.0 -- /tmp/gsb-venv/bin/python
+platform linux -- Python 3.11.2, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python3
 cachedir: .pytest_cache
 rootdir: /workspace
 configfile: pytest.ini
 plugins: anyio-4.16.0
-collecting ... collected 17 items
+collecting ... collected 23 items
 
-tests/test_api.py::test_health_docs_and_root PASSED                      [  5%]
-tests/test_api.py::test_seed_data_shape PASSED                           [ 11%]
-tests/test_api.py::test_trial_baseline_optimum_numbers PASSED            [ 17%]
-tests/test_api.py::test_empty_trial_equals_baseline PASSED               [ 23%]
-tests/test_api.py::test_trial_does_not_occupy_records PASSED             [ 29%]
-tests/test_api.py::test_compliant_worse_tentative_can_be_confirmed PASSED [ 35%]
-tests/test_api.py::test_mixed_batch_one_invalid_rejects_all PASSED       [ 41%]
-tests/test_api.py::test_batch_internal_record_conflict_rejected PASSED   [ 47%]
-tests/test_api.py::test_combo_mismatch_and_missing_record_flagged_at_trial PASSED [ 52%]
-tests/test_api.py::test_unknown_student_and_combo_404 PASSED             [ 58%]
-tests/test_api.py::test_old_trial_meets_conflict_and_existing_kept PASSED [ 64%]
-tests/test_api.py::test_old_trial_still_confirmable_if_state_unchanged PASSED [ 70%]
-tests/test_api.py::test_record_limit_16_and_duplicate PASSED             [ 76%]
-tests/test_api.py::test_unknown_ext_code_rejected PASSED                 [ 82%]
-tests/test_api.py::test_delete_record_protected_when_confirmed PASSED    [ 88%]
-tests/test_api.py::test_reset_demo_restores_seed PASSED                  [ 94%]
-tests/test_api.py::test_solver_prefers_global_optimum_over_greedy PASSED [100%]
+tests/test_api.py::test_health_docs_and_root PASSED                      [  4%]
+tests/test_api.py::test_seed_data_shape PASSED                           [  8%]
+tests/test_api.py::test_trial_baseline_optimum_numbers PASSED            [ 13%]
+tests/test_api.py::test_empty_trial_equals_baseline PASSED               [ 17%]
+tests/test_api.py::test_trial_does_not_occupy_records PASSED             [ 21%]
+tests/test_api.py::test_compliant_worse_tentative_can_be_confirmed PASSED [ 26%]
+tests/test_api.py::test_mixed_batch_one_invalid_rejects_all PASSED       [ 30%]
+tests/test_api.py::test_batch_internal_record_conflict_rejected PASSED   [ 34%]
+tests/test_api.py::test_combo_mismatch_and_missing_record_flagged_at_trial PASSED [ 39%]
+tests/test_api.py::test_unknown_student_and_combo_404 PASSED             [ 43%]
+tests/test_api.py::test_old_trial_meets_conflict_and_existing_kept PASSED [ 47%]
+tests/test_api.py::test_old_trial_still_confirmable_if_state_unchanged PASSED [ 52%]
+tests/test_api.py::test_record_limit_16_and_duplicate PASSED             [ 56%]
+tests/test_api.py::test_unknown_ext_code_rejected PASSED                 [ 60%]
+tests/test_api.py::test_delete_record_protected_when_confirmed PASSED    [ 65%]
+tests/test_api.py::test_reset_demo_restores_seed PASSED                  [ 69%]
+tests/test_api.py::test_trial_create_survives_concurrent_record_delete PASSED [ 73%]
+tests/test_api.py::test_trial_query_keeps_snapshot_and_consistent_live_check PASSED [ 78%]
+tests/test_api.py::test_trial_query_never_errors_under_concurrent_confirmation PASSED [ 82%]
+tests/test_api.py::test_http_concurrent_delete_and_create_never_500 PASSED [ 86%]
+tests/test_api.py::test_one_record_never_double_counted_across_trial_and_confirmation PASSED [ 91%]
+tests/test_api.py::test_solver_prefers_global_optimum_over_greedy PASSED [ 95%]
+tests/test_api.py::test_solver_rejects_overlapping_locked_records PASSED [100%]
 
 =============================== warnings summary ===============================
-../tmp/gsb-venv/lib/python3.11/site-packages/fastapi/testclient.py:1
-  /tmp/gsb-venv/lib/python3.11/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+../tmp/gsb-libs/fastapi/testclient.py:1
+  /tmp/gsb-libs/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-======================== 17 passed, 1 warning in 1.87s =========================
+======================== 23 passed, 1 warning in 2.56s =========================

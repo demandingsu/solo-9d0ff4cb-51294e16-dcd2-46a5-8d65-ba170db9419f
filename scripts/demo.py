@@ -7,6 +7,9 @@
   场景二  S2026002 先建旧试算（R1→C12），随后另一批确认占用其所需记录，
           再确认旧试算 → 409 整批退回，原有确认照旧。
   附加    混合批次一项无效 → 整批不写入；每生 16 条记录上限；重复记录拦截。
+  修复回归 删课撞上创建（并发，无 500、暂选无效仍给基线与原因）；
+          确认撞上查单（并发，查单始终 200、stale/valid 同时点）；
+          回看旧单保留原清单与起算依据；一条高数记录绝不双算两门课。
 
 用法：python scripts/demo.py [BASE_URL]
 退出码 0 表示全部断言通过。
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -272,6 +276,135 @@ def main() -> int:
     check(st == 409 and over["error"]["code"] == "RECORD_LIMIT",
           "第 17 条被拒（409 RECORD_LIMIT，最多 16 条）")
     print("    上限拦截信息：" + over["error"]["message"])
+
+    # ============================================================
+    # 修复回归 A：删课撞上创建（并发，旧版会 500）
+    # ============================================================
+    print("\n" + "=" * 78)
+    print("修复回归 A：并发「删 MATH-EXT-01」撞上「创建 R2→C21 试算单」")
+    print("=" * 78)
+    # 先重置，保证 S2026001 的 MATH-EXT-01 记录存在
+    call("POST", "/api/admin/reset-demo")
+    _, stu = call("GET", "/api/students/S2026001")
+    math_rid = next(r["id"] for r in stu["records"] if r["ext_code"] == "MATH-EXT-01")
+
+    race_status: list[tuple[str, int]] = []
+    barrier = threading.Barrier(2)
+
+    def race_create():
+        barrier.wait()
+        for _ in range(15):
+            st, body = call("POST", "/api/trials", {
+                "student_id": "S2026001",
+                "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+            })
+            race_status.append(("trial", st))
+
+    def race_delete():
+        barrier.wait()
+        for _ in range(15):
+            st, _ = call("DELETE", f"/api/students/S2026001/records/{math_rid}")
+            race_status.append(("delete", st))
+
+    ta = threading.Thread(target=race_create)
+    tb = threading.Thread(target=race_delete)
+    ta.start(); tb.start(); ta.join(); tb.join()
+
+    non_5xx = [s for _, s in race_status if s < 500]
+    check(len(non_5xx) == len(race_status),
+          f"并发 {len(race_status)} 次请求全部无 5xx（实际 5xx 数 "
+          f"{sum(1 for _, s in race_status if s >= 500)}）")
+    delete_200 = sum(1 for k, s in race_status if k == "delete" and s == 200)
+    check(delete_200 == 1, f"删除恰好成功一次（实际 {delete_200} 次），其余为业务 404")
+
+    # 删除落定后的试算单：暂选无效，但基线清单与原因照常返回
+    st, invalid_trial = call("POST", "/api/trials", {
+        "student_id": "S2026001",
+        "tentative": [{"required_course_id": "R2", "combo_id": "C21"}],
+    })
+    check(st == 201 and invalid_trial["live_check"]["valid"] is False,
+          "记录删除后新建试算单返回 201 且标记暂选无效（不 500）")
+    check(invalid_trial["result"]["with_tentative"] is None
+          and bool(invalid_trial["result"]["baseline"]["makeup_list"]),
+          "暂选无效时照常给出基线补修清单")
+    check(any(e["code"] == "RECORD_MISSING"
+              for e in invalid_trial["result"]["creation_errors"]),
+          "无效原因包含 RECORD_MISSING")
+
+    # ============================================================
+    # 修复回归 B：确认撞上查单（并发，查单始终可读、同时点判断）
+    # ============================================================
+    print("\n" + "=" * 78)
+    print("修复回归 B：并发「确认 R2→C21」撞上「反复回看旧试算 R1→C12」")
+    print("=" * 78)
+    call("POST", "/api/admin/reset-demo")
+    _, told = call("POST", "/api/trials", {
+        "student_id": "S2026002",
+        "tentative": [{"required_course_id": "R1", "combo_id": "C12"}],
+    })
+    tid_race = told["trial_id"]
+    base_delta = told["result"]["comparison"]["delta_makeup_hours"]
+    check(told["base_state"]["record_count"] == 5
+          and len(told["base_state"]["records"]) == 5,
+          "试算单起算依据保存完整修课记录快照（5 条）")
+
+    seen: list[dict] = []
+    stop = threading.Event()
+    barrier2 = threading.Barrier(2)
+
+    def query_loop():
+        barrier2.wait()
+        while not stop.is_set():
+            st, body = call("GET", f"/api/trials/{tid_race}")
+            if st == 200:
+                seen.append(body)
+
+    def confirm_race():
+        barrier2.wait()
+        st, body = call("POST", "/api/confirmations", {
+            "student_id": "S2026002",
+            "selections": [{"required_course_id": "R2", "combo_id": "C21"}],
+        })
+        return st, body
+
+    tq = threading.Thread(target=query_loop)
+    tq.start()
+    st_conf, conf_body = confirm_race()
+    stop.set()
+    tq.join()
+
+    check(st_conf == 201 and conf_body["confirmed_count"] == 1, "并发确认 R2→C21 成功")
+    check(bool(seen), f"并发期间查到 {len(seen)} 次试算单，全部 HTTP 200（无 500）")
+    final_view = seen[-1]
+    lc = final_view["live_check"]
+    check(lc["stale"] is True and lc["valid"] is False,
+          "确认落定后查单：stale=true 且 valid=false（同一时点判断，互不矛盾）")
+    check(any(e["code"] == "RECORD_ALREADY_USED" for e in lc["errors"]),
+          "复检原因包含 RECORD_ALREADY_USED")
+    check(final_view["result"]["comparison"]["delta_makeup_hours"] == base_delta,
+          f"回看保留创建时原清单（学时差仍为 {base_delta}，未被当前状态改写）")
+    check(final_view["base_state"]["record_count"] == 5,
+          "回看保留创建时的起算依据（5 条记录快照）")
+
+    # ============================================================
+    # 修复回归 C：一条高数记录绝不双算两门课
+    # ============================================================
+    print("\n" + "=" * 78)
+    print("修复回归 C：MATH-EXT-01 不得同时算给 R1 与 R2")
+    print("=" * 78)
+    st, double = call("POST", "/api/confirmations", {
+        "student_id": "S2026002",
+        "selections": [
+            {"required_course_id": "R1", "combo_id": "C11"},
+            {"required_course_id": "R2", "combo_id": "C21"},
+        ],
+    })
+    check(st == 409 and "RECORD_CONFLICT_IN_BATCH"
+          in [e["code"] for e in double["error"]["details"]["errors"]],
+          "同批两门必修抢同一条高数记录 → 409 批内冲突，整批退回")
+    _, stu_s2 = call("GET", "/api/students/S2026002")
+    check({g["required_course_id"] for g in stu_s2["recognitions"]} == {"R3", "R2"},
+          "双算被拦后确认态不变（仅种子 R3 与上一步 R2）")
 
     # ============================================================
     print("\n" + "=" * 78)

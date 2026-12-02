@@ -4,10 +4,13 @@
 
 - FastAPI + SQLite（标准库 `sqlite3`，无额外数据库服务）
 - 数据：必修学时、每门必修认可的外校课组合（可多候选）、学生已修外校记录（**每生最多 16 条**）
-- 规则：**每门必修只认一个组合；每条外校修课记录只用一次**
+- 规则：**每门必修只认一个组合；每条外校修课记录只用一次**（锁定层与求解层双重拦截，杜绝一条记录同时算给两门课）
 - 试算沿用已确认抵认，对比「无老师暂选」与「带老师暂选」两种情形下**最省学时的补修清单与学时差**
 - **试算不占用记录**；合规的暂选即使增加补修学时也能确认
 - 确认时按当前记录重新核对：**一批中一项无效即整批退回，原有确认照旧**（单事务 + 唯一约束兜底）
+- **试算单的创建与查询在单一数据库快照（单事务）内完成**：暂选核对、两份补修清单、单上保存的起算依据
+  （修课记录快照 + 已确认抵认快照 + 指纹）取自同一时点；试算途中删记录不会再 500，
+  回看旧单时原清单原样保留，过期提示（stale）与暂选是否仍可用（valid）按同一时点的当前状态判断
 - 启动后在 <http://localhost:8000/docs> 使用 Swagger UI 演示
 
 ## 一、用 Docker Compose 启动（推荐）
@@ -79,6 +82,14 @@ python3 scripts/demo.py http://localhost:8000
    - `POST /api/trials/{旧trial_id}/confirm` → **409 BATCH_INVALID**，整批退回；
      再 `GET /api/students/S2026002` 可见种子确认 `R3→C31` 与期间确认 `R2→C21` 都在，唯独 `R1` 未写入。
 7. 边界：`POST /api/students/S2026001/records` 反复加记录到第 17 条 → `409 RECORD_LIMIT`。
+8. 删记录后回看旧单（修复点）：先对 `S2026001` 建 `R2→C21` 试算，再
+   `DELETE /api/students/S2026001/records/{MATH-EXT-01 的 id}`，然后
+   `GET /api/trials/{trial_id}` → 仍返回创建时原清单（Δ40 不变），
+   `live_check.stale=true, valid=false`、原因 `RECORD_MISSING`；此时新建同暂选试算
+   → 201 且 `with_tentative=null`，但基线 `makeup_list` 与 `creation_errors` 照常给出（不 500）。
+9. 起算依据：任一试算响应的 `base_state` 内含创建时点完整 `records` 与 `confirmed` 快照及
+   `fingerprint`，与 `result` 两份清单、暂选核对结论同源；并发剧情（删课撞创建、确认撞查单）
+   可直接跑 `python3 scripts/demo.py`，全程无 5xx。
 
 ## 四、API 一览
 
@@ -93,8 +104,8 @@ python3 scripts/demo.py http://localhost:8000
 | POST | `/api/students/{id}/records` | 加外校记录（≤16；代码须在目录；同代码唯一） |
 | DELETE | `/api/students/{id}/records/{rid}` | 删未被确认占用的记录 |
 | GET | `/api/catalog` | 必修学时 + 每门必修的认可组合（含外校构件学时） |
-| POST | `/api/trials` | 发起试算（可带 `tentative` 暂选；空列表=纯自由最优） |
-| GET | `/api/trials/{tid}` | 旧试算快照 + 按当前记录的冲突复检（指纹 stale） |
+| POST | `/api/trials` | 发起试算（可带 `tentative` 暂选；空列表=纯自由最优）；单事务快照，暂选无效也返回基线清单与原因 |
+| GET | `/api/trials/{tid}` | 旧试算原清单/起算依据快照 + 同一时点当前状态的冲突复检（指纹 stale 与 valid 一致） |
 | POST | `/api/trials/{tid}/confirm` | 按当前记录确认该试算暂选，整批事务 |
 | POST | `/api/confirmations` | 直接提交一批确认，同样整批核对、事务写入 |
 | POST | `/api/admin/reset-demo` | 清空并重播种子（演示可重复） |
@@ -112,9 +123,16 @@ students 1—N student_records（每生 ≤16，UNIQUE(student, ext_code)）
 required_courses 1—N combos 1—N combo_items N—1 ext_courses
 students 1—N recognitions N—1 combos
 recognitions 1—N recognition_records N—1 student_records（UNIQUE(record_id) 全局一条记录只用一次）
-trials（试算快照，不关联 recognition_records，即不占记录）
+trials（试算快照，不关联 recognition_records，即不占记录；
+        base_state_json 保存起算依据：修课记录快照 + 已确认抵认快照 + 状态指纹）
 ```
 
+- **单一快照一致性**：`POST /api/trials` 与 `GET /api/trials/{id}` 在一个数据库事务内
+  完成「装载当前记录与确认 → 暂选核对 → 两份补修清单 → 指纹/起算依据」，全程同一时点；
+  事务持锁期间并发的删记录/确认写入被序列化，因此试算途中删记录不会产生 500，
+  也不会出现一条记录被同时算给两门课。回看旧单返回的 `result`/`base_state` 永远是创建时
+  保存的原清单与依据，`live_check.stale`（指纹是否变化）与 `live_check.valid`（暂选当前是否
+  仍可用）取自同一份当前状态快照，二者时点严格一致。
 - 组合可行性：组合内每个外校代码都能在该生记录中找到（按 `ext_code` 匹配）。
 - 抵认学时 = 组合所匹配记录的当前学时之和，按必修学时封顶；
   某门必修的补修学时 = `max(0, 必修学时 − 抵认学时)`；补修清单 = 补修学时 > 0 的必修项。
@@ -122,6 +140,7 @@ trials（试算快照，不关联 recognition_records，即不占记录）
   只需把选项成本改为 0/必修学时，求解器与接口结构不变——见 DELIVERY.md 余项。）
 - 精确求解：记录子集位掩码（≤16 → 2^16）+ 按必修顺序的 DP，
   锁定项（已确认 + 老师暂选）先占用记录，其余必修求全局最小补修学时；
+  锁定项之间若共享记录会被求解器显式拒绝（`ValueError` 兜底，正常路径已由整批校验拦截）；
   同分时按「占用记录更少 → 组合 id 字典序」确定唯一方案。
 
 ## 六、目录结构
